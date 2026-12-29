@@ -6,7 +6,7 @@ use bevy_math::{vec2, Vec2, Vec3, Vec3A, Vec3Swizzles};
 use bevy_platform::collections::HashMap;
 use bevy_platform::collections::HashSet;
 use bevy_shape::{Aabb2d, Aabb3d, BoundingVolume};
-use bytemuck::{bytes_of, cast_slice};
+use bytemuck::cast_slice;
 use core::hash::{Hash, Hasher};
 #[cfg(feature = "serialize")]
 use serde::{Deserialize, Serialize};
@@ -414,58 +414,6 @@ pub enum VertexAttributeValues {
 }
 
 impl VertexAttributeValues {
-    /// Creates a new [`VertexAttributeValues`] with the storage for given [`VertexFormat`].
-    pub(crate) fn new(format: VertexFormat) -> Self {
-        match format {
-            VertexFormat::Uint8x2 => VertexAttributeValues::Uint8x2(Vec::new()),
-            VertexFormat::Uint8x4 => VertexAttributeValues::Uint8x4(Vec::new()),
-            VertexFormat::Sint8x2 => VertexAttributeValues::Sint8x2(Vec::new()),
-            VertexFormat::Sint8x4 => VertexAttributeValues::Sint8x4(Vec::new()),
-            VertexFormat::Unorm8x2 => VertexAttributeValues::Unorm8x2(Vec::new()),
-            VertexFormat::Unorm8x4 => VertexAttributeValues::Unorm8x4(Vec::new()),
-            VertexFormat::Snorm8x2 => VertexAttributeValues::Snorm8x2(Vec::new()),
-            VertexFormat::Snorm8x4 => VertexAttributeValues::Snorm8x4(Vec::new()),
-            VertexFormat::Uint16x2 => VertexAttributeValues::Uint16x2(Vec::new()),
-            VertexFormat::Uint16x4 => VertexAttributeValues::Uint16x4(Vec::new()),
-            VertexFormat::Sint16x2 => VertexAttributeValues::Sint16x2(Vec::new()),
-            VertexFormat::Sint16x4 => VertexAttributeValues::Sint16x4(Vec::new()),
-            VertexFormat::Unorm16x2 => VertexAttributeValues::Unorm16x2(Vec::new()),
-            VertexFormat::Unorm16x4 => VertexAttributeValues::Unorm16x4(Vec::new()),
-            VertexFormat::Snorm16x2 => VertexAttributeValues::Snorm16x2(Vec::new()),
-            VertexFormat::Snorm16x4 => VertexAttributeValues::Snorm16x4(Vec::new()),
-            VertexFormat::Float32 => VertexAttributeValues::Float32(Vec::new()),
-            VertexFormat::Float32x2 => VertexAttributeValues::Float32x2(Vec::new()),
-            VertexFormat::Float32x3 => VertexAttributeValues::Float32x3(Vec::new()),
-            VertexFormat::Float32x4 => VertexAttributeValues::Float32x4(Vec::new()),
-            VertexFormat::Uint32 => VertexAttributeValues::Uint32(Vec::new()),
-            VertexFormat::Uint32x2 => VertexAttributeValues::Uint32x2(Vec::new()),
-            VertexFormat::Uint32x3 => VertexAttributeValues::Uint32x3(Vec::new()),
-            VertexFormat::Uint32x4 => VertexAttributeValues::Uint32x4(Vec::new()),
-            VertexFormat::Sint32 => VertexAttributeValues::Sint32(Vec::new()),
-            VertexFormat::Sint32x2 => VertexAttributeValues::Sint32x2(Vec::new()),
-            VertexFormat::Sint32x3 => VertexAttributeValues::Sint32x3(Vec::new()),
-            VertexFormat::Sint32x4 => VertexAttributeValues::Sint32x4(Vec::new()),
-            VertexFormat::Uint8 => VertexAttributeValues::Uint8(Vec::new()),
-            VertexFormat::Sint8 => VertexAttributeValues::Sint8(Vec::new()),
-            VertexFormat::Snorm8 => VertexAttributeValues::Snorm8(Vec::new()),
-            VertexFormat::Unorm8 => VertexAttributeValues::Unorm8(Vec::new()),
-            VertexFormat::Uint16 => VertexAttributeValues::Uint16(Vec::new()),
-            VertexFormat::Sint16 => VertexAttributeValues::Sint16(Vec::new()),
-            VertexFormat::Snorm16 => VertexAttributeValues::Snorm16(Vec::new()),
-            VertexFormat::Unorm16 => VertexAttributeValues::Unorm16(Vec::new()),
-            VertexFormat::Float16 => VertexAttributeValues::Float16(Vec::new()),
-            VertexFormat::Float16x2 => VertexAttributeValues::Float16x2(Vec::new()),
-            VertexFormat::Float16x4 => VertexAttributeValues::Float16x4(Vec::new()),
-            VertexFormat::Float64 => VertexAttributeValues::Float64(Vec::new()),
-            VertexFormat::Float64x2 => VertexAttributeValues::Float64x2(Vec::new()),
-            VertexFormat::Float64x3 => VertexAttributeValues::Float64x3(Vec::new()),
-            VertexFormat::Float64x4 => VertexAttributeValues::Float64x4(Vec::new()),
-            VertexFormat::Unorm8x4Bgra => VertexAttributeValues::Unorm8x4Bgra(Vec::new()),
-            VertexFormat::Unorm10_10_10_2 => VertexAttributeValues::Unorm10_10_10_2(Vec::new()),
-            VertexFormat::Snorm10_10_10_2 => VertexAttributeValues::Snorm10_10_10_2(Vec::new()),
-        }
-    }
-
     /// Returns the number of vertices in this [`VertexAttributeValues`]. For a single
     /// mesh, all of the [`VertexAttributeValues`] must have the same length.
     #[expect(
@@ -685,345 +633,69 @@ impl VertexAttributeValues {
         Some(VertexAttributeValues::Unorm16x2(values))
     }
 
+    /// Compacts this attribute buffer in-place to retain only elements at `sorted_indices`,
+    /// which must be strictly increasing and within bounds.
     #[expect(
         clippy::match_same_arms,
         reason = "Although the `values` binding on some match arms may have matching types, each variant has different semantics; thus it's not guaranteed that they will use the same type forever."
     )]
-    pub(crate) fn get_bytes_at(&self, i: usize) -> &[u8] {
-        match self {
-            VertexAttributeValues::Float32(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint32(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint32(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float32x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint32x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint32x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float32x3(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint32x3(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint32x3(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float32x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint32x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint32x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint16x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm16x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint16x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm16x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint16x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm16x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint16x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm16x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint8x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm8x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint8x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm8x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint8x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm8x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint8x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm8x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint8(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint8(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm8(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm8(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Uint16(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Sint16(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm16(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm16(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float16(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float16x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float16x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float64(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float64x2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float64x3(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Float64x4(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm10_10_10_2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Snorm10_10_10_2(values) => bytes_of(&values[i]),
-            VertexAttributeValues::Unorm8x4Bgra(values) => bytes_of(&values[i]),
+    pub(crate) fn compact_sorted_indices(&mut self, sorted_indices: &[usize]) {
+        fn compact<T: Copy>(values: &mut Vec<T>, sorted_indices: &[usize]) {
+            debug_assert!(sorted_indices.windows(2).all(|w| w[0] < w[1]));
+            for (dst, &src) in sorted_indices.iter().enumerate() {
+                values[dst] = values[src];
+            }
+            values.truncate(sorted_indices.len());
+            values.shrink_to_fit();
         }
-    }
 
-    #[expect(
-        clippy::match_same_arms,
-        reason = "Although the `values` binding on some match arms may have matching types, each variant has different semantics; thus it's not guaranteed that they will use the same type forever."
-    )]
-    pub(crate) fn push_from(&mut self, source: &VertexAttributeValues, i: usize) {
-        match (self, source) {
-            (VertexAttributeValues::Float32(this), VertexAttributeValues::Float32(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float32(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Sint32(this), VertexAttributeValues::Sint32(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint32(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint32(this), VertexAttributeValues::Uint32(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint32(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float32x2(this), VertexAttributeValues::Float32x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float32x2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Sint32x2(this), VertexAttributeValues::Sint32x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint32x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint32x2(this), VertexAttributeValues::Uint32x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint32x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float32x3(this), VertexAttributeValues::Float32x3(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float32x3(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Sint32x3(this), VertexAttributeValues::Sint32x3(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint32x3(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint32x3(this), VertexAttributeValues::Uint32x3(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint32x3(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float32x4(this), VertexAttributeValues::Float32x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float32x4(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Sint32x4(this), VertexAttributeValues::Sint32x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint32x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint32x4(this), VertexAttributeValues::Uint32x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint32x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Sint16x2(this), VertexAttributeValues::Sint16x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint16x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm16x2(this), VertexAttributeValues::Snorm16x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm16x2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Uint16x2(this), VertexAttributeValues::Uint16x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint16x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm16x2(this), VertexAttributeValues::Unorm16x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm16x2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Sint16x4(this), VertexAttributeValues::Sint16x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint16x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm16x4(this), VertexAttributeValues::Snorm16x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm16x4(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Uint16x4(this), VertexAttributeValues::Uint16x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint16x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm16x4(this), VertexAttributeValues::Unorm16x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm16x4(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Sint8x2(this), VertexAttributeValues::Sint8x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint8x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm8x2(this), VertexAttributeValues::Snorm8x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm8x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint8x2(this), VertexAttributeValues::Uint8x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint8x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm8x2(this), VertexAttributeValues::Unorm8x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm8x2(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Sint8x4(this), VertexAttributeValues::Sint8x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint8x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm8x4(this), VertexAttributeValues::Snorm8x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm8x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint8x4(this), VertexAttributeValues::Uint8x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint8x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm8x4(this), VertexAttributeValues::Unorm8x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm8x4(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint8(this), VertexAttributeValues::Uint8(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint8(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Sint8(this), VertexAttributeValues::Sint8(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint8(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm8(this), VertexAttributeValues::Unorm8(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm8(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm8(this), VertexAttributeValues::Snorm8(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm8(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Uint16(this), VertexAttributeValues::Uint16(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Uint16(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Sint16(this), VertexAttributeValues::Sint16(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Sint16(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Unorm16(this), VertexAttributeValues::Unorm16(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm16(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Snorm16(this), VertexAttributeValues::Snorm16(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm16(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float16(this), VertexAttributeValues::Float16(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float16(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float16x2(this), VertexAttributeValues::Float16x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float16x2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Float16x4(this), VertexAttributeValues::Float16x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float16x4(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Float64(this), VertexAttributeValues::Float64(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float64(_), _) => panic!("Mismatched vertex attribute values"),
-            (VertexAttributeValues::Float64x2(this), VertexAttributeValues::Float64x2(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float64x2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Float64x3(this), VertexAttributeValues::Float64x3(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float64x3(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (VertexAttributeValues::Float64x4(this), VertexAttributeValues::Float64x4(source)) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Float64x4(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (
-                VertexAttributeValues::Unorm10_10_10_2(this),
-                VertexAttributeValues::Unorm10_10_10_2(source),
-            ) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm10_10_10_2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (
-                VertexAttributeValues::Snorm10_10_10_2(this),
-                VertexAttributeValues::Snorm10_10_10_2(source),
-            ) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Snorm10_10_10_2(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-            (
-                VertexAttributeValues::Unorm8x4Bgra(this),
-                VertexAttributeValues::Unorm8x4Bgra(source),
-            ) => {
-                this.push(source[i]);
-            }
-            (VertexAttributeValues::Unorm8x4Bgra(_), _) => {
-                panic!("Mismatched vertex attribute values")
-            }
-        }
-    }
-
-    #[expect(
-        clippy::match_same_arms,
-        reason = "Although the `values` binding on some match arms may have matching types, each variant has different semantics; thus it's not guaranteed that they will use the same type forever."
-    )]
-    pub(crate) fn shrink_to_fit(&mut self) {
         match self {
-            VertexAttributeValues::Float32(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint32(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint32(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float32x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint32x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint32x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float32x3(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint32x3(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint32x3(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float32x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint32x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint32x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint16x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm16x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint16x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm16x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint16x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm16x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint16x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm16x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint8x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm8x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint8x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm8x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint8x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm8x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint8x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm8x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint8(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint8(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm8(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm8(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Uint16(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Sint16(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm16(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm16(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float16(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float16x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float16x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float64(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float64x2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float64x3(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Float64x4(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm10_10_10_2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Snorm10_10_10_2(v) => v.shrink_to_fit(),
-            VertexAttributeValues::Unorm8x4Bgra(v) => v.shrink_to_fit(),
+            VertexAttributeValues::Float32(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint32(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint32(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float32x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint32x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint32x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float32x3(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint32x3(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint32x3(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float32x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint32x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint32x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint16x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm16x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint16x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm16x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint16x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm16x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint16x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm16x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint8x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm8x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint8x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm8x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint8x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm8x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint8x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm8x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint8(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint8(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm8(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm8(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Uint16(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Sint16(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm16(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm16(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float16(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float16x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float16x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float64(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float64x2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float64x3(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Float64x4(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm10_10_10_2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Snorm10_10_10_2(values) => compact(values, sorted_indices),
+            VertexAttributeValues::Unorm8x4Bgra(values) => compact(values, sorted_indices),
         }
     }
 }
