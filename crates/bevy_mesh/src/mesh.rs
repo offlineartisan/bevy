@@ -17,12 +17,14 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use bevy_asset::{Asset, RenderAssetUsages};
 use bevy_math::*;
-use bevy_platform::collections::{hash_map, HashMap};
+#[cfg(feature = "serialize")]
+use bevy_platform::collections::HashMap;
+use bevy_platform::collections::HashTable;
+use bevy_platform::hash::FixedHasher;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_shape::{Aabb2d, Aabb3d, Triangle3d};
 use bytemuck::cast_slice;
-use core::hash::{Hash, Hasher};
-use core::ptr;
+use core::hash::{BuildHasher, Hasher};
 #[cfg(feature = "serialize")]
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1550,86 +1552,212 @@ impl Mesh {
             },
         }
 
-        #[derive(Copy, Clone)]
-        struct VertexRef<'a> {
-            mesh_attributes: &'a BTreeMap<MeshVertexAttributeId, MeshAttributeData>,
-            i: usize,
-        }
-        impl<'a> VertexRef<'a> {
-            fn push_to(&self, target: &mut BTreeMap<MeshVertexAttributeId, MeshAttributeData>) {
-                for (key, this_attribute_data) in self.mesh_attributes.iter() {
-                    let target_attribute_data = target.get_mut(key).unwrap(); // ok to unwrap, all keys added to new_attributes below
-                    target_attribute_data
-                        .values
-                        .push_from(&this_attribute_data.values, self.i);
-                }
-            }
-        }
-        impl<'a> PartialEq for VertexRef<'a> {
-            fn eq(&self, other: &Self) -> bool {
-                assert!(ptr::eq(self.mesh_attributes, other.mesh_attributes));
-                for values in self.mesh_attributes.values() {
-                    if values.values.get_bytes_at(self.i) != values.values.get_bytes_at(other.i) {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-        impl<'a> Eq for VertexRef<'a> {}
-        impl<'a> Hash for VertexRef<'a> {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                for values in self.mesh_attributes.values() {
-                    values.values.get_bytes_at(self.i).hash(state);
-                }
-            }
-        }
-
         let old_attributes = self.attributes.as_ref()?;
+        let vertex_count = self.count_vertices();
 
-        let mut new_attributes: BTreeMap<MeshVertexAttributeId, MeshAttributeData> = self
-            .attributes
-            .as_ref()?
-            .iter()
-            .map(|(k, v)| {
-                (
-                    *k,
-                    MeshAttributeData {
-                        attribute: v.attribute,
-                        values: VertexAttributeValues::new(VertexFormat::from(&v.values)),
-                    },
-                )
-            })
-            .collect();
+        #[inline]
+        fn hash_bytes(bytes: &[u8]) -> u64 {
+            let mut hasher = FixedHasher.build_hasher();
+            hasher.write(bytes);
+            hasher.finish()
+        }
 
-        let mut vertex_to_new_index: HashMap<VertexRef, u32> = HashMap::new();
-        let mut indices = Vec::with_capacity(self.count_vertices());
-        for i in 0..self.count_vertices() {
-            let len: u32 = vertex_to_new_index
-                .len()
-                .try_into()
-                .expect("The number of vertices exceeds u32::MAX");
-            let vertex_ref = VertexRef {
-                mesh_attributes: old_attributes,
-                i,
-            };
-            let j = match vertex_to_new_index.entry(vertex_ref) {
-                hash_map::Entry::Occupied(e) => *e.get(),
-                hash_map::Entry::Vacant(e) => {
-                    e.insert(len);
-                    vertex_ref.push_to(&mut new_attributes);
-                    len
+        #[inline]
+        fn intern_vertex(
+            table: &mut HashTable<u32>,
+            unique_bytes: &mut Vec<u8>,
+            unique_indices: &mut Vec<usize>,
+            vertex_stride: usize,
+            old_index: usize,
+            current: &[u8],
+        ) -> u32 {
+            let hash = hash_bytes(current);
+            if let Some(&existing) = table.find(hash, |&unique_idx| {
+                let start = unique_idx as usize * vertex_stride;
+                &unique_bytes[start..start + vertex_stride] == current
+            }) {
+                existing
+            } else {
+                let new_idx: u32 = unique_indices
+                    .len()
+                    .try_into()
+                    .expect("The number of vertices exceeds u32::MAX");
+                unique_bytes.extend_from_slice(current);
+                unique_indices.push(old_index);
+                table.insert_unique(hash, new_idx, |&unique_idx| {
+                    let start = unique_idx as usize * vertex_stride;
+                    hash_bytes(&unique_bytes[start..start + vertex_stride])
+                });
+                new_idx
+            }
+        }
+
+        fn scatter_attribute<const S: usize>(
+            dst_block: &mut [u8],
+            vertex_stride: usize,
+            attr_offset: usize,
+            src_chunk: &[u8],
+        ) {
+            let (src_elems, _) = src_chunk.as_chunks::<S>();
+            for (dst_vertex, src_elem) in dst_block.chunks_exact_mut(vertex_stride).zip(src_elems) {
+                dst_vertex[attr_offset..attr_offset + S].copy_from_slice(src_elem);
+            }
+        }
+
+        let mut stack_attrs = [(&[][..], 0usize, 0usize); 8];
+        let mut heap_attrs = Vec::new();
+        let attr_count = old_attributes.len();
+        let raw_attrs: &mut [(&[u8], usize, usize)] = if attr_count <= stack_attrs.len() {
+            &mut stack_attrs[..attr_count]
+        } else {
+            heap_attrs.resize(attr_count, (&[][..], 0, 0));
+            &mut heap_attrs
+        };
+        let mut vertex_stride = 0usize;
+        for (dst, v) in raw_attrs.iter_mut().zip(old_attributes.values()) {
+            let stride = VertexFormat::from(&v.values).size() as usize;
+            let bytes = &v.values.get_bytes()[..vertex_count * stride];
+            *dst = (bytes, stride, vertex_stride);
+            vertex_stride += stride;
+        }
+
+        let mut indices = Vec::with_capacity(vertex_count);
+        let initial_cap = if vertex_count == 0 || vertex_stride == 0 {
+            0
+        } else {
+            (vertex_count / 4).max(vertex_count.min(64))
+        };
+        let mut unique_indices = Vec::with_capacity(initial_cap);
+        let mut unique_bytes: Vec<u8> =
+            Vec::with_capacity(initial_cap.saturating_mul(vertex_stride));
+        let mut table: HashTable<u32> = HashTable::with_capacity(initial_cap);
+
+        if vertex_count > 0 && vertex_stride > 0 {
+            if let &[(bytes, stride, _)] = &*raw_attrs {
+                for (i, current) in bytes.chunks_exact(stride).enumerate() {
+                    let new_index = intern_vertex(
+                        &mut table,
+                        &mut unique_bytes,
+                        &mut unique_indices,
+                        stride,
+                        i,
+                        current,
+                    );
+                    indices.push(new_index);
                 }
-            };
-            indices.push(j);
-        }
-        drop(vertex_to_new_index);
+            } else {
+                const STACK_BLOCK_BYTES: usize = 2048;
+                const MAX_BLOCK_VERTS: usize = 64;
+                let mut stack_buf = [0u8; STACK_BLOCK_BYTES];
+                let mut heap_buf = Vec::new();
+                let (block_verts, block_buf): (usize, &mut [u8]) =
+                    if vertex_stride <= STACK_BLOCK_BYTES {
+                        let verts = (STACK_BLOCK_BYTES / vertex_stride)
+                            .min(MAX_BLOCK_VERTS)
+                            .min(vertex_count);
+                        (verts, &mut stack_buf[..verts * vertex_stride])
+                    } else {
+                        heap_buf.resize(vertex_stride, 0);
+                        (1, &mut heap_buf)
+                    };
 
-        for v in new_attributes.values_mut() {
-            v.values.shrink_to_fit();
+                let mut block_start = 0;
+                while block_start < vertex_count {
+                    let chunk_len = (vertex_count - block_start).min(block_verts);
+                    let dst_block = &mut block_buf[..chunk_len * vertex_stride];
+
+                    for &(bytes, stride, attr_offset) in &*raw_attrs {
+                        let src_chunk =
+                            &bytes[block_start * stride..(block_start + chunk_len) * stride];
+                        match stride {
+                            1 => scatter_attribute::<1>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            2 => scatter_attribute::<2>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            4 => scatter_attribute::<4>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            8 => scatter_attribute::<8>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            12 => scatter_attribute::<12>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            16 => scatter_attribute::<16>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            24 => scatter_attribute::<24>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            32 => scatter_attribute::<32>(
+                                dst_block,
+                                vertex_stride,
+                                attr_offset,
+                                src_chunk,
+                            ),
+                            _ => {
+                                for (dst_vertex, src_elem) in dst_block
+                                    .chunks_exact_mut(vertex_stride)
+                                    .zip(src_chunk.chunks_exact(stride))
+                                {
+                                    dst_vertex[attr_offset..attr_offset + stride]
+                                        .copy_from_slice(src_elem);
+                                }
+                            }
+                        }
+                    }
+
+                    for (k, current) in dst_block.chunks_exact(vertex_stride).enumerate() {
+                        let new_index = intern_vertex(
+                            &mut table,
+                            &mut unique_bytes,
+                            &mut unique_indices,
+                            vertex_stride,
+                            block_start + k,
+                            current,
+                        );
+                        indices.push(new_index);
+                    }
+
+                    block_start += chunk_len;
+                }
+            }
         }
 
-        self.attributes = MeshExtractableData::Data(new_attributes);
+        drop(table);
+        drop(unique_bytes);
+        drop(heap_attrs);
+
+        for attribute_data in self.attributes.as_mut()?.values_mut() {
+            if attribute_data.values.len() != unique_indices.len() {
+                attribute_data
+                    .values
+                    .compact_sorted_indices(&unique_indices);
+            }
+        }
         self.indices = MeshExtractableData::Data(Indices::U32(indices));
 
         Ok(())
@@ -3246,7 +3374,10 @@ mod tests {
     use super::Mesh;
     #[cfg(feature = "serialize")]
     use super::SerializedMesh;
-    use crate::mesh::{Indices, MeshWindingInvertError, VertexAttributeValues};
+    use crate::mesh::{
+        Indices, MeshAccessError, MeshMergeDuplicateVerticesError, MeshWindingInvertError,
+        VertexAttributeValues,
+    };
     use crate::{
         AttributeQuantization, MeshAttributeCompressionFlags, MeshVertexAttribute,
         PrimitiveTopology,
@@ -3710,6 +3841,649 @@ mod tests {
         };
         assert_eq!(&positions, new_positions);
         assert_eq!(&uvs, new_uvs);
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_single_attribute() {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+
+        mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(mesh.indices(), Some(&Indices::U32(vec![0, 1, 0, 2, 1])));
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+            Some(&VertexAttributeValues::Float32x3(vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+            ]))
+        );
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_edge_cases() {
+        // Empty mesh (no attributes).
+        let mut empty = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        empty.merge_duplicate_vertices().unwrap();
+        assert_eq!(empty.indices(), Some(&Indices::U32(vec![])));
+        assert_eq!(empty.count_vertices(), 0);
+
+        // Attributes present with zero vertices.
+        let mut zero_verts = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
+        zero_verts.merge_duplicate_vertices().unwrap();
+        assert_eq!(zero_verts.indices(), Some(&Indices::U32(vec![])));
+        assert_eq!(zero_verts.count_vertices(), 0);
+
+        // All unique vertices preserve exact order and values.
+        let unique_pos = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let unique_uv = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let all_unique = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, unique_pos.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, unique_uv.clone())
+        .with_merge_duplicate_vertices()
+        .unwrap();
+        assert_eq!(all_unique.indices(), Some(&Indices::U32(vec![0, 1, 2])));
+        assert_eq!(
+            all_unique.attribute(Mesh::ATTRIBUTE_POSITION),
+            Some(&VertexAttributeValues::Float32x3(unique_pos))
+        );
+        assert_eq!(
+            all_unique.attribute(Mesh::ATTRIBUTE_UV_0),
+            Some(&VertexAttributeValues::Float32x2(unique_uv))
+        );
+
+        // All identical vertices collapse to a single vertex.
+        let mut all_same = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[3.0, 4.0, 5.0]; 10])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.5, 0.25]; 10]);
+        all_same.merge_duplicate_vertices().unwrap();
+        assert_eq!(all_same.indices(), Some(&Indices::U32(vec![0; 10])));
+        assert_eq!(all_same.count_vertices(), 1);
+
+        // Indices already set (both U32 and empty U16) return IndicesAlreadySet.
+        let mut indexed_u32 = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]])
+        .with_inserted_indices(Indices::U32(vec![0]));
+        assert!(matches!(
+            indexed_u32.merge_duplicate_vertices(),
+            Err(MeshMergeDuplicateVerticesError::IndicesAlreadySet)
+        ));
+        let mut indexed_u16 = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]])
+        .with_inserted_indices(Indices::U16(vec![]));
+        assert!(matches!(
+            indexed_u16.merge_duplicate_vertices(),
+            Err(MeshMergeDuplicateVerticesError::IndicesAlreadySet)
+        ));
+
+        // Extracted mesh returns ExtractedToRenderWorld.
+        let mut extracted = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]]);
+        let _ = extracted.take_gpu_data();
+        assert!(matches!(
+            extracted.merge_duplicate_vertices(),
+            Err(MeshMergeDuplicateVerticesError::MeshAccessError(
+                MeshAccessError::ExtractedToRenderWorld
+            ))
+        ));
+
+        // Indices extracted independently of attributes still returns ExtractedToRenderWorld.
+        let mut extracted_indices = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]]);
+        extracted_indices.indices = super::MeshExtractableData::ExtractedToRenderWorld;
+        assert!(matches!(
+            extracted_indices.merge_duplicate_vertices(),
+            Err(MeshMergeDuplicateVerticesError::MeshAccessError(
+                MeshAccessError::ExtractedToRenderWorld
+            ))
+        ));
+
+        // Large enough unique vertex count to force multiple hash-table rehashes and
+        // SwissTable tag collisions, followed by duplicates of early rehashed vertices.
+        let mut rehash_pos: Vec<[f32; 3]> = (0..2000u32)
+            .map(|i| [i as f32, (i * 3) as f32, (i * 7) as f32])
+            .collect();
+        let mut rehash_uv: Vec<[f32; 2]> = (0..2000u32)
+            .map(|i| [i as f32 * 0.25, i as f32 * 0.5])
+            .collect();
+        for &dup in &[0usize, 1, 500, 1999] {
+            rehash_pos.push(rehash_pos[dup]);
+            rehash_uv.push(rehash_uv[dup]);
+        }
+        let mut rehash_mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, rehash_pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, rehash_uv);
+        rehash_mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(rehash_mesh.count_vertices(), 2000);
+        let Some(Indices::U32(rehash_indices)) = rehash_mesh.indices() else {
+            panic!("Expected U32 indices");
+        };
+        assert_eq!(rehash_indices.len(), 2004);
+        assert_eq!(&rehash_indices[2000..], &[0, 1, 500, 1999]);
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_float_bit_patterns() {
+        let nan_a = f32::from_bits(0x7fc0_0001);
+        let nan_b = f32::from_bits(0x7fc0_0002);
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.0, 0.0, 0.0],
+                [-0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [-0.0, 0.0, 0.0],
+                [nan_a, 1.0, 2.0],
+                [nan_a, 1.0, 2.0],
+                [nan_b, 1.0, 2.0],
+            ],
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 7]);
+
+        mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(
+            mesh.indices(),
+            Some(&Indices::U32(vec![0, 1, 0, 1, 2, 2, 3]))
+        );
+        assert_eq!(mesh.count_vertices(), 4);
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_mismatched_attribute_lengths() {
+        // Mismatched with duplicates.
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]],
+        );
+        mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(mesh.indices(), Some(&Indices::U32(vec![0, 1, 0])));
+        assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().len(), 2);
+        assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_UV_0).unwrap().len(), 2);
+
+        // Mismatched where prefix vertices are all unique (must still truncate longer attribute).
+        let mut unique_prefix = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0], [1.0, 0.0]]);
+        unique_prefix.merge_duplicate_vertices().unwrap();
+        assert_eq!(unique_prefix.indices(), Some(&Indices::U32(vec![0, 1])));
+        assert_eq!(
+            unique_prefix
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            unique_prefix.attribute(Mesh::ATTRIBUTE_UV_0).unwrap().len(),
+            2
+        );
+
+        // Mismatched where one attribute has zero vertices (must clear longer attributes).
+        let mut zero_mismatch = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new())
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]],
+        );
+        zero_mismatch.merge_duplicate_vertices().unwrap();
+        assert_eq!(zero_mismatch.indices(), Some(&Indices::U32(vec![])));
+        assert_eq!(
+            zero_mismatch
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            zero_mismatch.attribute(Mesh::ATTRIBUTE_UV_0).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_multi_block_and_wide_stride() {
+        // 150 vertices spanning multiple 64-vertex blocks with non-zero remainder and
+        // cross-block duplicates (stride = 48 bytes <= 2048).
+        let mut positions = Vec::with_capacity(150);
+        let mut normals = Vec::with_capacity(150);
+        let mut uvs = Vec::with_capacity(150);
+        let mut tangents = Vec::with_capacity(150);
+        for i in 0..150usize {
+            let k = i % 37;
+            positions.push([k as f32, (k * 2) as f32, (k * 3) as f32]);
+            normals.push([0.0, 1.0, 0.0]);
+            uvs.push([k as f32 * 0.1, k as f32 * 0.2]);
+            tangents.push([1.0, 0.0, 0.0, 1.0]);
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents.clone());
+
+        mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(mesh.count_vertices(), 37);
+        let expected_indices: Vec<u32> = (0..150).map(|i| (i % 37) as u32).collect();
+        assert_eq!(mesh.indices(), Some(&Indices::U32(expected_indices)));
+        mesh.duplicate_vertices();
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+            Some(&VertexAttributeValues::Float32x3(positions))
+        );
+
+        // Wide vertex stride (70 * 32 = 2240 bytes > 2048-byte stack block buffer),
+        // exercising both the heap attribute list (> 8 attrs) and heap block fallback.
+        let pattern = [0usize, 1, 2, 0, 1, 0];
+        let mut wide = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        for a in 0..70u64 {
+            let attr =
+                MeshVertexAttribute::new("WIDE", 9000 + a, wgpu_types::VertexFormat::Float64x4);
+            let mut vals: Vec<[f64; 4]> = pattern
+                .iter()
+                .map(|&k| {
+                    let f = k as f64 + a as f64 * 0.125;
+                    [f, f + 1.0, f + 2.0, f + 3.0]
+                })
+                .collect();
+            // Make last vertex differ from vertex 0 only in the final attribute.
+            if a == 69 {
+                vals[5][3] += 1.0;
+            }
+            wide.insert_attribute(attr, VertexAttributeValues::Float64x4(vals));
+        }
+        let orig_wide = wide.clone();
+        wide.merge_duplicate_vertices().unwrap();
+        assert_eq!(wide.indices(), Some(&Indices::U32(vec![0, 1, 2, 0, 1, 3])));
+        assert_eq!(wide.count_vertices(), 4);
+        wide.duplicate_vertices();
+        assert_eq!(wide, orig_wide);
+    }
+
+    #[test]
+    fn merge_duplicate_vertices_all_vertex_formats() {
+        use crate::VertexFormat;
+
+        let pat = [0usize, 1, 2, 0, 3, 1, 4, 2, 0];
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        let mut add = |id: u64, fmt: VertexFormat, vals: VertexAttributeValues| {
+            mesh.insert_attribute(MeshVertexAttribute::new("FMT", 3000 + id, fmt), vals);
+        };
+        let u8v = |k: usize| (k as u8).wrapping_mul(19);
+        let i8v = |k: usize| (k as i8).wrapping_mul(11).wrapping_sub(15);
+        let u16v = |k: usize| (k as u16).wrapping_mul(503);
+        let i16v = |k: usize| (k as i16).wrapping_mul(401).wrapping_sub(1000);
+        let u32v = |k: usize| (k as u32).wrapping_mul(50_021);
+        let i32v = |k: usize| (k as i32).wrapping_mul(40_009).wrapping_sub(20_000);
+        let f16v = |k: usize| half::f16::from_f32(k as f32 * 0.5 - 1.0);
+        let f32v = |k: usize| k as f32 * 0.75 - 1.0;
+        let f64v = |k: usize| k as f64 * 0.25 - 1.0;
+
+        add(
+            0,
+            VertexFormat::Uint8,
+            VertexAttributeValues::Uint8(pat.map(u8v).to_vec()),
+        );
+        add(
+            1,
+            VertexFormat::Uint8x2,
+            VertexAttributeValues::Uint8x2(pat.map(|k| [u8v(k), u8v(k + 1)]).to_vec()),
+        );
+        add(
+            2,
+            VertexFormat::Uint8x4,
+            VertexAttributeValues::Uint8x4(
+                pat.map(|k| [u8v(k), u8v(k + 1), u8v(k + 2), u8v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            3,
+            VertexFormat::Sint8,
+            VertexAttributeValues::Sint8(pat.map(i8v).to_vec()),
+        );
+        add(
+            4,
+            VertexFormat::Sint8x2,
+            VertexAttributeValues::Sint8x2(pat.map(|k| [i8v(k), i8v(k + 1)]).to_vec()),
+        );
+        add(
+            5,
+            VertexFormat::Sint8x4,
+            VertexAttributeValues::Sint8x4(
+                pat.map(|k| [i8v(k), i8v(k + 1), i8v(k + 2), i8v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            6,
+            VertexFormat::Unorm8,
+            VertexAttributeValues::Unorm8(pat.map(u8v).to_vec()),
+        );
+        add(
+            7,
+            VertexFormat::Unorm8x2,
+            VertexAttributeValues::Unorm8x2(pat.map(|k| [u8v(k), u8v(k + 1)]).to_vec()),
+        );
+        add(
+            8,
+            VertexFormat::Unorm8x4,
+            VertexAttributeValues::Unorm8x4(
+                pat.map(|k| [u8v(k), u8v(k + 1), u8v(k + 2), u8v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            9,
+            VertexFormat::Snorm8,
+            VertexAttributeValues::Snorm8(pat.map(i8v).to_vec()),
+        );
+        add(
+            10,
+            VertexFormat::Snorm8x2,
+            VertexAttributeValues::Snorm8x2(pat.map(|k| [i8v(k), i8v(k + 1)]).to_vec()),
+        );
+        add(
+            11,
+            VertexFormat::Snorm8x4,
+            VertexAttributeValues::Snorm8x4(
+                pat.map(|k| [i8v(k), i8v(k + 1), i8v(k + 2), i8v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            12,
+            VertexFormat::Uint16,
+            VertexAttributeValues::Uint16(pat.map(u16v).to_vec()),
+        );
+        add(
+            13,
+            VertexFormat::Uint16x2,
+            VertexAttributeValues::Uint16x2(pat.map(|k| [u16v(k), u16v(k + 1)]).to_vec()),
+        );
+        add(
+            14,
+            VertexFormat::Uint16x4,
+            VertexAttributeValues::Uint16x4(
+                pat.map(|k| [u16v(k), u16v(k + 1), u16v(k + 2), u16v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            15,
+            VertexFormat::Sint16,
+            VertexAttributeValues::Sint16(pat.map(i16v).to_vec()),
+        );
+        add(
+            16,
+            VertexFormat::Sint16x2,
+            VertexAttributeValues::Sint16x2(pat.map(|k| [i16v(k), i16v(k + 1)]).to_vec()),
+        );
+        add(
+            17,
+            VertexFormat::Sint16x4,
+            VertexAttributeValues::Sint16x4(
+                pat.map(|k| [i16v(k), i16v(k + 1), i16v(k + 2), i16v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            18,
+            VertexFormat::Unorm16,
+            VertexAttributeValues::Unorm16(pat.map(u16v).to_vec()),
+        );
+        add(
+            19,
+            VertexFormat::Unorm16x2,
+            VertexAttributeValues::Unorm16x2(pat.map(|k| [u16v(k), u16v(k + 1)]).to_vec()),
+        );
+        add(
+            20,
+            VertexFormat::Unorm16x4,
+            VertexAttributeValues::Unorm16x4(
+                pat.map(|k| [u16v(k), u16v(k + 1), u16v(k + 2), u16v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            21,
+            VertexFormat::Snorm16,
+            VertexAttributeValues::Snorm16(pat.map(i16v).to_vec()),
+        );
+        add(
+            22,
+            VertexFormat::Snorm16x2,
+            VertexAttributeValues::Snorm16x2(pat.map(|k| [i16v(k), i16v(k + 1)]).to_vec()),
+        );
+        add(
+            23,
+            VertexFormat::Snorm16x4,
+            VertexAttributeValues::Snorm16x4(
+                pat.map(|k| [i16v(k), i16v(k + 1), i16v(k + 2), i16v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            24,
+            VertexFormat::Float16,
+            VertexAttributeValues::Float16(pat.map(f16v).to_vec()),
+        );
+        add(
+            25,
+            VertexFormat::Float16x2,
+            VertexAttributeValues::Float16x2(pat.map(|k| [f16v(k), f16v(k + 1)]).to_vec()),
+        );
+        add(
+            26,
+            VertexFormat::Float16x4,
+            VertexAttributeValues::Float16x4(
+                pat.map(|k| [f16v(k), f16v(k + 1), f16v(k + 2), f16v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            27,
+            VertexFormat::Float32,
+            VertexAttributeValues::Float32(pat.map(f32v).to_vec()),
+        );
+        add(
+            28,
+            VertexFormat::Float32x2,
+            VertexAttributeValues::Float32x2(pat.map(|k| [f32v(k), f32v(k + 1)]).to_vec()),
+        );
+        add(
+            29,
+            VertexFormat::Float32x3,
+            VertexAttributeValues::Float32x3(
+                pat.map(|k| [f32v(k), f32v(k + 1), f32v(k + 2)]).to_vec(),
+            ),
+        );
+        add(
+            30,
+            VertexFormat::Float32x4,
+            VertexAttributeValues::Float32x4(
+                pat.map(|k| [f32v(k), f32v(k + 1), f32v(k + 2), f32v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            31,
+            VertexFormat::Uint32,
+            VertexAttributeValues::Uint32(pat.map(u32v).to_vec()),
+        );
+        add(
+            32,
+            VertexFormat::Uint32x2,
+            VertexAttributeValues::Uint32x2(pat.map(|k| [u32v(k), u32v(k + 1)]).to_vec()),
+        );
+        add(
+            33,
+            VertexFormat::Uint32x3,
+            VertexAttributeValues::Uint32x3(
+                pat.map(|k| [u32v(k), u32v(k + 1), u32v(k + 2)]).to_vec(),
+            ),
+        );
+        add(
+            34,
+            VertexFormat::Uint32x4,
+            VertexAttributeValues::Uint32x4(
+                pat.map(|k| [u32v(k), u32v(k + 1), u32v(k + 2), u32v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            35,
+            VertexFormat::Sint32,
+            VertexAttributeValues::Sint32(pat.map(i32v).to_vec()),
+        );
+        add(
+            36,
+            VertexFormat::Sint32x2,
+            VertexAttributeValues::Sint32x2(pat.map(|k| [i32v(k), i32v(k + 1)]).to_vec()),
+        );
+        add(
+            37,
+            VertexFormat::Sint32x3,
+            VertexAttributeValues::Sint32x3(
+                pat.map(|k| [i32v(k), i32v(k + 1), i32v(k + 2)]).to_vec(),
+            ),
+        );
+        add(
+            38,
+            VertexFormat::Sint32x4,
+            VertexAttributeValues::Sint32x4(
+                pat.map(|k| [i32v(k), i32v(k + 1), i32v(k + 2), i32v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            39,
+            VertexFormat::Float64,
+            VertexAttributeValues::Float64(pat.map(f64v).to_vec()),
+        );
+        add(
+            40,
+            VertexFormat::Float64x2,
+            VertexAttributeValues::Float64x2(pat.map(|k| [f64v(k), f64v(k + 1)]).to_vec()),
+        );
+        add(
+            41,
+            VertexFormat::Float64x3,
+            VertexAttributeValues::Float64x3(
+                pat.map(|k| [f64v(k), f64v(k + 1), f64v(k + 2)]).to_vec(),
+            ),
+        );
+        add(
+            42,
+            VertexFormat::Float64x4,
+            VertexAttributeValues::Float64x4(
+                pat.map(|k| [f64v(k), f64v(k + 1), f64v(k + 2), f64v(k + 3)])
+                    .to_vec(),
+            ),
+        );
+        add(
+            43,
+            VertexFormat::Unorm10_10_10_2,
+            VertexAttributeValues::Unorm10_10_10_2(pat.map(u32v).to_vec()),
+        );
+        add(
+            44,
+            VertexFormat::Snorm10_10_10_2,
+            VertexAttributeValues::Snorm10_10_10_2(pat.map(i32v).to_vec()),
+        );
+        let mut last = pat
+            .map(|k| [u8v(k), u8v(k + 1), u8v(k + 2), u8v(k + 3)])
+            .to_vec();
+        last[8][3] ^= 1;
+        add(
+            45,
+            VertexFormat::Unorm8x4Bgra,
+            VertexAttributeValues::Unorm8x4Bgra(last),
+        );
+
+        let orig = mesh.clone();
+        mesh.merge_duplicate_vertices().unwrap();
+        assert_eq!(
+            mesh.indices(),
+            Some(&Indices::U32(vec![0, 1, 2, 0, 3, 1, 4, 2, 5]))
+        );
+        assert_eq!(mesh.count_vertices(), 6);
+        mesh.duplicate_vertices();
+        assert_eq!(mesh, orig);
     }
 
     #[test]
